@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest>
+  <control namespace="Contoso" constructor="BpfPipelineKanban" version="0.3.0"
+            display-name-key="BPF Pipeline Kanban" description-key="Drag-and-drop kanban board driven by a real Business Process Flow, with sequential-only moves and required-field validation"
+            control-type="standard">
+
+    <data-set name="records" display-name-key="Records" />
+
+    <property name="processName"
+              display-name-key="Process name"
+              description-key="Exact name of the active Business Process Flow to use, e.g. Sales Process"
+              of-type="SingleLine.Text"
+              usage="input"
+              required="true" />
+
+    <property name="valueField"
+              display-name-key="Value field (logical name, optional)"
+              description-key="Logical name of a currency or number column to total per column, e.g. estimatedvalue"
+              of-type="SingleLine.Text"
+              usage="input"
+              required="false" />
+
+    <property name="alwaysShowStageFields"
+              display-name-key="Always show stage fields on move"
+              description-key="If enabled, every stage move shows a popup with all of that stages fields, required or not, instead of only popping up when something required is missing"
+              of-type="TwoOptions"
+              usage="input"
+              required="false" />
+
+    <resources>
+      <code path="index.ts" order="1" />
+      <css path="css/BpfPipelineKanban.css" order="1" />
+    </resources>
+
+    <feature-usage>
+      <uses-feature name="WebAPI" required="true" />
+      <uses-feature name="Utility" required="true" />
+    </feature-usage>
+
+  </control>
+</manifest>
