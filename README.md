@@ -26,7 +26,6 @@ A Power Apps component framework (PCF) dataset control for Dynamics 365 / Datave
 ### Option A — Install the packaged solution (recommended)
 
 1. Download the latest managed solution `.zip` from this repo's [Releases](../../releases) page
-   (currently a **pre-release**: tested in a simulated Dynamics page, not yet in a live environment, so try it in a test environment first)
 2. In [make.powerapps.com](https://make.powerapps.com), **Solutions → Import solution**, select the zip
 3. Open the view you want this on (e.g. an Opportunity view) → **Components** → add **BPF Pipeline Kanban**
 4. Set the properties:
@@ -51,6 +50,7 @@ Getting a BPF's real stage order and required fields isn't exposed through a cle
 
 ## Known limitations
 
+- **Totals don't convert currencies** — if records use different currencies, use a base-currency column such as `estimatedvalue_base` as the value field
 - **2,000 records per board** — all pages of the view load automatically up to that limit; above it, the board says that counts and totals cover only the loaded records
 - **One table per process** — stages that belong to a different table (for example a Lead-to-Opportunity process) aren't supported
 
