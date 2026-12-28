@@ -176,6 +176,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
   private pendingOverrides: Record<string, string> = {}; // recordId -> stage GUID, optimistic
   private confirmedMoves = new Set<string>(); // moves saved on the server; override dropped on next load
   private lastPageRequestAt = -1;
+  private columnsRequested = false;
   private loadSequence = 0; // ignores answers from an older load that arrives late
   private collectionNameCache = new Map<string, string>(); // entity logical name -> real OData collection name
   private navigationPropertyCache = new Map<string, string>(); // field logical name -> real @odata.bind navigation property name
@@ -201,6 +202,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
 
   public updateView(context: ComponentFramework.Context<IInputs>): void {
     this.context = context;
+    if (this.requestMissingColumns([this.valueField])) return;
     if (this.stagesLoaded) {
       this.loadInstancesAndRender();
       this.requestNextPage();
@@ -529,7 +531,24 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     });
   }
 
-  // ---------- paging ----------
+  // ---------- columns and paging ----------
+
+  /**
+   * Record values are only available for columns that are part of the dataset.
+   * Without this check, a field missing from the view silently reads as empty.
+   * Asks Dynamics to load the missing ones. Returns true while waiting.
+   */
+  private requestMissingColumns(fields: string[]): boolean {
+    const dataSet = this.context.parameters.records;
+    if (dataSet.loading || dataSet.error || this.columnsRequested) return false;
+    const missing = fields.filter((f) => f && !dataSet.columns.some((c) => c.name === f));
+    if (missing.length === 0 || !dataSet.addColumn) return false;
+    this.columnsRequested = true;
+    missing.forEach((f) => dataSet.addColumn?.(f));
+    this.lastPageRequestAt = -1;
+    dataSet.refresh();
+    return true;
+  }
 
   /**
    * A dataset only holds the pages loaded so far, so counts and totals would
