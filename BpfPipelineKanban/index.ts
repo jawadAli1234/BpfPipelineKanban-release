@@ -20,6 +20,17 @@ interface InstanceInfo {
   traversedPath: string;
 }
 
+/** Where this process stores its progress. Differs per table and per process. */
+interface InstanceTable {
+  logicalName: string; // e.g. "opportunitysalesprocess" or "new_bpf_ab12..."
+  collectionName: string;
+  primaryKey: string;
+  recordAttribute: string; // lookup from the instance back to the record
+  recordNav: string;
+  stageNav: string;
+  processNav: string;
+}
+
 interface PicklistOption {
   Value: number;
   Label: { UserLocalizedLabel: { Label: string } | null };
@@ -121,6 +132,29 @@ function findDataFieldName(node: unknown): string | null {
   return null;
 }
 
+/** Escapes text before it goes into innerHTML: record names and labels are user data. */
+function esc(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Upper limit on records loaded into one board, so a huge view can't hang the browser. */
+const MAX_RECORDS = 2000;
+
+const ODATA_HEADERS = { "OData-MaxVersion": "4.0", "OData-Version": "4.0", Accept: "application/json" };
+
+/** Record ids per request when loading progress, to stay under the URL length limit. */
+const INSTANCE_BATCH = 50;
+
+/** Dataverse isn't consistent about braces and casing in ids. */
+function normId(id: string): string {
+  return id.replace(/[{}]/g, "").toLowerCase();
+}
+
 export class BpfPipelineKanban implements ComponentFramework.StandardControl<IInputs, IOutputs> {
   private container!: HTMLDivElement;
   private context!: ComponentFramework.Context<IInputs>;
@@ -133,12 +167,16 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
 
   private stages: StageDef[] = [];
   private processId = "";
+  private instanceTable: InstanceTable | null = null;
   private stagesLoaded = false;
   private stagesLoadError: string | null = null;
 
   // recordId -> BPF instance info (empty if the record never started this process)
   private instanceByRecord = new Map<string, InstanceInfo>();
   private pendingOverrides: Record<string, string> = {}; // recordId -> stage GUID, optimistic
+  private confirmedMoves = new Set<string>(); // moves saved on the server; override dropped on next load
+  private lastPageRequestAt = -1;
+  private loadSequence = 0; // ignores answers from an older load that arrives late
   private collectionNameCache = new Map<string, string>(); // entity logical name -> real OData collection name
   private navigationPropertyCache = new Map<string, string>(); // field logical name -> real @odata.bind navigation property name
 
@@ -165,6 +203,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     this.context = context;
     if (this.stagesLoaded) {
       this.loadInstancesAndRender();
+      this.requestNextPage();
     }
   }
 
@@ -181,8 +220,9 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
   private async loadProcessDefinition(): Promise<void> {
     try {
       const url =
-        `/api/data/v9.2/workflows?$select=workflowid,clientdata` +
+        `/api/data/v9.2/workflows?$select=workflowid,uniquename,primaryentity,clientdata` +
         `&$filter=name eq '${this.processName.replace(/'/g, "''")}' and category eq 4 and statecode eq 1` +
+        ` and primaryentity eq '${this.entityTypeName}'` +
         `&$top=1`;
 
       const response = await fetch(url, {
@@ -190,9 +230,9 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-      const data = (await response.json()) as { value: { workflowid: string; clientdata: string }[] };
+      const data = (await response.json()) as { value: { workflowid: string; uniquename: string; clientdata: string }[] };
       if (data.value.length === 0) {
-        throw new Error(`No active process named "${this.processName}" found`);
+        throw new Error(`No active process named "${this.processName}" found for table "${this.entityTypeName}"`);
       }
 
       this.processId = data.value[0].workflowid;
@@ -222,13 +262,63 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
         );
       }
 
+      this.instanceTable = await this.resolveInstanceTable(data.value[0].uniquename);
       this.stages = stages;
       this.stagesLoaded = true;
       this.loadInstancesAndRender();
+      this.requestNextPage();
     } catch (err) {
       this.stagesLoadError = (err as Error).message;
       this.renderShell(`Couldn't load process definition: ${this.stagesLoadError}`);
     }
+  }
+
+  /**
+   * Every Business Process Flow keeps its progress in its own table, named
+   * after the process's unique name. The column names differ between
+   * Microsoft's built-in processes and custom ones, so read them from metadata.
+   */
+  private async resolveInstanceTable(uniqueName: string): Promise<InstanceTable> {
+    const logicalName = (uniqueName ?? "").toLowerCase();
+    const response = await fetch(
+      `/api/data/v9.2/EntityDefinitions(LogicalName='${logicalName}')` +
+        `?$select=EntitySetName,PrimaryIdAttribute` +
+        `&$expand=ManyToOneRelationships($select=ReferencedEntity,ReferencingAttribute,ReferencingEntityNavigationPropertyName)`,
+      { headers: ODATA_HEADERS }
+    );
+    if (!response.ok) throw new Error(`Couldn't read the process table "${logicalName}" (HTTP ${response.status})`);
+
+    const meta = (await response.json()) as {
+      EntitySetName: string;
+      PrimaryIdAttribute: string;
+      ManyToOneRelationships: {
+        ReferencedEntity: string;
+        ReferencingAttribute: string;
+        ReferencingEntityNavigationPropertyName: string;
+      }[];
+    };
+    const rels = meta.ManyToOneRelationships;
+    const candidates = rels.filter((r) => r.ReferencedEntity === this.entityTypeName);
+    const toRecord =
+      candidates.find(
+        (r) =>
+          r.ReferencingAttribute === `bpf_${this.entityTypeName}id` ||
+          r.ReferencingAttribute === `${this.entityTypeName}id`
+      ) ?? candidates[0];
+    if (!toRecord) throw new Error(`Process table "${logicalName}" has no link to "${this.entityTypeName}"`);
+
+    const nav = (attribute: string) =>
+      rels.find((r) => r.ReferencingAttribute === attribute)?.ReferencingEntityNavigationPropertyName ?? attribute;
+
+    return {
+      logicalName,
+      collectionName: meta.EntitySetName,
+      primaryKey: meta.PrimaryIdAttribute,
+      recordAttribute: toRecord.ReferencingAttribute,
+      recordNav: toRecord.ReferencingEntityNavigationPropertyName,
+      stageNav: nav("activestageid"),
+      processNav: nav("processid"),
+    };
   }
 
   // ---------- BPF instance loading ----------
@@ -236,7 +326,8 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
   private async loadInstancesAndRender(): Promise<void> {
     const dataSet = this.context.parameters.records;
     if (dataSet.loading) {
-      this.renderShell("Loading records\u2026");
+      // Keep an existing board on screen while more data loads.
+      if (!this.container.querySelector(".bpk-board")) this.renderShell("Loading records\u2026");
       return;
     }
     if (dataSet.error) {
@@ -252,37 +343,47 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     }
 
     try {
-      // One query for every visible record's BPF instance, rather than one
-      // call per record — keeps this reasonably cheap for typical view sizes.
-      const idFilter = recordIds.map((id: string) => `_opportunityid_value eq ${id}`).join(" or ");
-      const url =
-        `/api/data/v9.2/opportunitysalesprocesses` +
-        `?$select=businessprocessflowinstanceid,_activestageid_value,traversedpath,_opportunityid_value` +
-        `&$filter=(${idFilter})`;
+      const sequence = ++this.loadSequence;
+      const table = this.instanceTable;
+      if (!table) return;
+      const recordKey = `_${table.recordAttribute}_value`;
 
-      const response = await fetch(url, {
-        headers: { "OData-MaxVersion": "4.0", "OData-Version": "4.0", Accept: "application/json" },
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-      const data = (await response.json()) as {
-        value: {
-          businessprocessflowinstanceid: string;
-          _activestageid_value: string | null;
-          traversedpath: string;
-          _opportunityid_value: string;
-        }[];
-      };
+      // One query per batch of records rather than one call per record.
+      const batches: string[][] = [];
+      for (let i = 0; i < recordIds.length; i += INSTANCE_BATCH) {
+        batches.push(recordIds.slice(i, i + INSTANCE_BATCH));
+      }
+      const confirmed = [...this.confirmedMoves];
 
       const map = new Map<string, InstanceInfo>();
-      data.value.forEach((row) => {
-        map.set(row._opportunityid_value, {
-          instanceId: row.businessprocessflowinstanceid,
-          activeStageId: row._activestageid_value,
-          traversedPath: row.traversedpath ?? "",
+      const loadBatch = async (ids: string[]): Promise<void> => {
+        const filter = ids.map((id) => `${recordKey} eq ${normId(id)}`).join(" or ");
+        const response = await fetch(
+          `/api/data/v9.2/${table.collectionName}` +
+            `?$select=${table.primaryKey},_activestageid_value,traversedpath,${recordKey}&$filter=(${filter})`,
+          { headers: ODATA_HEADERS }
+        );
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = (await response.json()) as { value: Record<string, string | null>[] };
+        data.value.forEach((row) => {
+          map.set(normId(row[recordKey] ?? ""), {
+            instanceId: row[table.primaryKey] ?? "",
+            activeStageId: row._activestageid_value,
+            traversedPath: row.traversedpath ?? "",
+          });
         });
-      });
+      };
+      // A few at a time, to stay clear of Dataverse's request limits.
+      for (let i = 0; i < batches.length; i += 4) {
+        await Promise.all(batches.slice(i, i + 4).map(loadBatch));
+      }
+      if (sequence !== this.loadSequence) return; // a newer load is already running
+
       this.instanceByRecord = map;
+      confirmed.forEach((id) => {
+        delete this.pendingOverrides[id];
+        this.confirmedMoves.delete(id);
+      });
 
       const records = recordIds.map((id: string) => dataSet.records[id]);
       this.renderBoard(records);
@@ -294,12 +395,12 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
   // ---------- rendering ----------
 
   private renderShell(message: string): void {
-    this.container.innerHTML = `<div class="bpk-root"><div class="bpk-status">${message}</div></div>`;
+    this.container.innerHTML = `<div class="bpk-root"><div class="bpk-status">${esc(message)}</div></div>`;
   }
 
   private currentStageOrder(recordId: string): number {
     const override = this.pendingOverrides[recordId];
-    const stageId = override ?? this.instanceByRecord.get(recordId)?.activeStageId ?? null;
+    const stageId = override ?? this.instanceByRecord.get(normId(recordId))?.activeStageId ?? null;
     if (!stageId) return 0; // never started this process — treated as sitting at the first stage
     const stage = this.stages.find((s) => s.id === stageId);
     return stage ? stage.order : 0;
@@ -325,6 +426,8 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
       board.appendChild(this.buildColumn(stage, grouped.get(stage.order) ?? []));
     });
 
+    const notice = this.partialNotice("bpk");
+    if (notice) root.appendChild(notice);
     root.appendChild(board);
     this.container.innerHTML = "";
     this.container.appendChild(root);
@@ -364,11 +467,11 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     }
 
     const emptyState =
-      records.length === 0 ? `<div class="bpk-col-empty">No opportunities in this stage</div>` : "";
+      records.length === 0 ? `<div class="bpk-col-empty">No records in this stage</div>` : "";
 
     col.innerHTML = `
       <div class="bpk-col-head">
-        <span class="bpk-col-title">${stage.name}</span>
+        <span class="bpk-col-title">${esc(stage.name)}</span>
         <span class="bpk-col-count">${records.length}</span>
       </div>
       ${totalText}
@@ -394,11 +497,11 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     const valueLine = this.valueField
       ? (() => {
           const fv = record.getFormattedValue(this.valueField);
-          return fv ? `<div class="bpk-card-value">${fv}</div>` : "";
+          return fv ? `<div class="bpk-card-value">${esc(fv)}</div>` : "";
         })()
       : "";
 
-    card.innerHTML = `<div class="bpk-card-title">${title}</div>${valueLine}`;
+    card.innerHTML = `<div class="bpk-card-title">${esc(title)}</div>${valueLine}`;
 
     card.addEventListener("dragstart", (e) => {
       e.dataTransfer?.setData("text/plain", record.getRecordId());
@@ -424,6 +527,36 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
       const recordId = e.dataTransfer?.getData("text/plain");
       if (recordId) this.moveCard(recordId, stage);
     });
+  }
+
+  // ---------- paging ----------
+
+  /**
+   * A dataset only holds the pages loaded so far, so counts and totals would
+   * be wrong on bigger views. Asks for the next page until everything is in
+   * (or MAX_RECORDS is reached). Each page arrives as a new updateView call.
+   */
+  private requestNextPage(): void {
+    const dataSet = this.context.parameters.records;
+    if (dataSet.loading || dataSet.error) return;
+    const loaded = dataSet.sortedRecordIds.length;
+    if (!dataSet.paging?.hasNextPage || loaded >= MAX_RECORDS) return;
+    if (loaded === this.lastPageRequestAt) return; // already asked, or the host added nothing
+    this.lastPageRequestAt = loaded;
+    dataSet.paging.loadNextPage();
+  }
+
+  /** Tells the user when the numbers on the board don't cover the whole view yet. */
+  private partialNotice(prefix: string): HTMLElement | null {
+    const dataSet = this.context.parameters.records;
+    if (!dataSet.paging?.hasNextPage) return null;
+    const loaded = dataSet.sortedRecordIds.length;
+    const notice = document.createElement("div");
+    notice.className = `${prefix}-notice`;
+    notice.textContent =
+      `Showing the first ${loaded.toLocaleString()} records. ` +
+      `Counts and totals cover only these. Filter the view to see the rest.`;
+    return notice;
   }
 
   // ---------- actions ----------
@@ -480,16 +613,18 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
 
   /** The actual stage-move write, shared by the normal drag path and the modal's success path. */
   private async performMove(recordId: string, targetStage: StageDef, forward: boolean): Promise<void> {
+    this.confirmedMoves.delete(recordId);
     this.pendingOverrides[recordId] = targetStage.id;
     this.renderBoard(this.currentRecords());
 
     try {
-      const instance = this.instanceByRecord.get(recordId);
+      const instance = this.instanceByRecord.get(normId(recordId));
       if (instance) {
         await this.updateInstanceStage(instance, targetStage, forward);
       } else {
         await this.createInstanceAtStage(recordId, targetStage);
       }
+      this.confirmedMoves.add(recordId);
       await this.loadInstancesAndRender();
     } catch (err) {
       delete this.pendingOverrides[recordId];
@@ -549,8 +684,9 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     forward: boolean
   ): Promise<void> {
     const newPath = this.buildNewTraversedPath(instance.traversedPath, forward, targetStage.id);
-    await this.context.webAPI.updateRecord("opportunitysalesprocess", instance.instanceId, {
-      "activestageid@odata.bind": `/processstages(${targetStage.id})`,
+    const table = this.instanceTable as InstanceTable;
+    await this.context.webAPI.updateRecord(table.logicalName, instance.instanceId, {
+      [`${table.stageNav}@odata.bind`]: `/processstages(${targetStage.id})`,
       traversedpath: newPath,
     });
   }
@@ -561,10 +697,12 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     // what a real sequential walk through the BPF would have produced.
     const upToTarget = this.stages.filter((s) => s.order <= targetStage.order).map((s) => s.id);
 
-    await this.context.webAPI.createRecord("opportunitysalesprocess", {
-      "opportunityid@odata.bind": `/opportunities(${recordId})`,
-      "processid@odata.bind": `/workflows(${this.processId})`,
-      "activestageid@odata.bind": `/processstages(${targetStage.id})`,
+    const table = this.instanceTable as InstanceTable;
+    const recordCollection = await this.resolveCollectionName(this.entityTypeName);
+    await this.context.webAPI.createRecord(table.logicalName, {
+      [`${table.recordNav}@odata.bind`]: `/${recordCollection}(${normId(recordId)})`,
+      [`${table.processNav}@odata.bind`]: `/workflows(${this.processId})`,
+      [`${table.stageNav}@odata.bind`]: `/processstages(${targetStage.id})`,
       traversedpath: upToTarget.join(","),
     });
   }
@@ -632,7 +770,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
         .bpk-modal-field { margin-bottom: 14px; }
         .bpk-modal-field label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
         .bpk-modal-required { color: #D9534F; }
-        .bpk-modal-field input, .bpk-modal-field select {
+        .bpk-modal-field input, .bpk-modal-field select, .bpk-modal-field textarea {
           width: 100%; padding: 7px 9px; border: 1px solid #E1E4EC; border-radius: 6px;
           font-size: 13px; box-sizing: border-box;
         }
@@ -649,11 +787,11 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
         .bpk-modal-save:disabled { opacity: 0.5; cursor: not-allowed; }
       </style>
       <div class="bpk-modal">
-        <h3>${missingFields.length > 0 ? `Before moving to "${targetStage.name}"` : `Moving to "${targetStage.name}"`}</h3>
+        <h3>${missingFields.length > 0 ? `Before moving to "${esc(targetStage.name)}"` : `Moving to "${esc(targetStage.name)}"`}</h3>
         <p class="bpk-modal-sub">${
           missingFields.length > 0
-            ? `"${currentStage.name}" requires these fields to be filled in first.`
-            : `Review "${currentStage.name}"'s fields before moving on.`
+            ? `"${esc(currentStage.name)}" requires these fields to be filled in first.`
+            : `Review "${esc(currentStage.name)}"'s fields before moving on.`
         }</p>
         <div class="bpk-modal-fields">
           <div class="bpk-modal-loading">Loading field details\u2026</div>
@@ -737,12 +875,12 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
           const opts = meta.options
             .map((o) => {
               const selected = current !== undefined && current !== null && Number(current) === o.Value ? " selected" : "";
-              return `<option value="${o.Value}"${selected}>${o.Label.UserLocalizedLabel?.Label ?? o.Value}</option>`;
+              return `<option value="${o.Value}"${selected}>${esc(o.Label.UserLocalizedLabel?.Label ?? o.Value)}</option>`;
             })
             .join("");
           return `
             <div class="bpk-modal-field">
-              <label>${meta.displayName}${requiredMark}</label>
+              <label>${esc(meta.displayName)}${requiredMark}</label>
               <select data-field="${meta.fieldName}" data-type="picklist">
                 <option value="">\u2014 select \u2014</option>${opts}
               </select>
@@ -756,16 +894,16 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
           const label = chosenLookups[meta.fieldName]?.name || "Choose\u2026";
           return `
             <div class="bpk-modal-field">
-              <label>${meta.displayName}${requiredMark}</label>
+              <label>${esc(meta.displayName)}${requiredMark}</label>
               <button type="button" class="bpk-modal-lookup-btn" data-field="${meta.fieldName}"
-                data-targets='${JSON.stringify(meta.lookupTargets ?? [])}'>${label}</button>
+                data-targets='${esc(JSON.stringify(meta.lookupTargets ?? []))}'>${esc(label)}</button>
             </div>`;
         }
         if (["Integer", "Decimal", "Double", "Money", "BigInt"].includes(meta.attributeType)) {
           const val = typeof current === "number" ? current : "";
           return `
             <div class="bpk-modal-field">
-              <label>${meta.displayName}${requiredMark}</label>
+              <label>${esc(meta.displayName)}${requiredMark}</label>
               <input type="number" data-field="${meta.fieldName}" data-type="number" value="${val}" />
             </div>`;
         }
@@ -773,7 +911,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
           const val = typeof current === "string" ? current.slice(0, 10) : "";
           return `
             <div class="bpk-modal-field">
-              <label>${meta.displayName}${requiredMark}</label>
+              <label>${esc(meta.displayName)}${requiredMark}</label>
               <input type="date" data-field="${meta.fieldName}" data-type="date" value="${val}" />
             </div>`;
         }
@@ -782,7 +920,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
           const falseSel = current === false ? " selected" : "";
           return `
             <div class="bpk-modal-field">
-              <label>${meta.displayName}${requiredMark}</label>
+              <label>${esc(meta.displayName)}${requiredMark}</label>
               <select data-field="${meta.fieldName}" data-type="boolean">
                 <option value="">\u2014 select \u2014</option>
                 <option value="true"${trueSel}>Mark as complete</option>
@@ -791,16 +929,32 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
             </div>`;
         }
         const val = typeof current === "string" ? current : "";
+        if (meta.attributeType === "Memo") {
+          return `
+            <div class="bpk-modal-field">
+              <label>${esc(meta.displayName)}${requiredMark}</label>
+              <textarea rows="4" data-field="${meta.fieldName}" data-type="text">\n${esc(val)}</textarea>
+            </div>`;
+        }
         return `
           <div class="bpk-modal-field">
-            <label>${meta.displayName}${requiredMark}</label>
-            <input type="text" data-field="${meta.fieldName}" data-type="text" value="${val}" />
+            <label>${esc(meta.displayName)}${requiredMark}</label>
+            <input type="text" data-field="${meta.fieldName}" data-type="text" value="${esc(val)}" />
           </div>`;
       })
       .join("");
 
+    // Remember what each field held when the popup opened. Only fields the user
+    // really changes are saved: writing everything back would, for example,
+    // reset the time part of a date-and-time field that was only being shown.
+    const initialValues = new Map<string, string>();
+    fieldsContainer
+      .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("input, select, textarea")
+      .forEach((el) => initialValues.set(el.dataset.field as string, el.value));
+    const changedLookups = new Set<string>();
+
     const checkAllFilled = (): boolean => {
-      const inputs = fieldsContainer.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-field]");
+      const inputs = fieldsContainer.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[data-field]");
       for (const el of Array.from(inputs)) {
         if (el.tagName === "BUTTON") continue; // lookup buttons checked separately below
         if (!requiredNames.has(el.dataset.field as string)) continue; // optional field — never blocks Save
@@ -825,7 +979,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     checkAllFilled(); // reflect pre-filled values in the initial button state
 
     fieldsContainer
-      .querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")
+      .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("input, select, textarea")
       .forEach((el) => el.addEventListener("input", () => (saveBtn.disabled = !checkAllFilled())));
 
     fieldsContainer.querySelectorAll<HTMLButtonElement>(".bpk-modal-lookup-btn").forEach((btn) => {
@@ -849,6 +1003,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
               entityType: chosen.entityType,
               name: chosen.name ?? "",
             };
+            changedLookups.add(field);
             btn.textContent = chosen.name ?? "Selected";
             saveBtn.disabled = !checkAllFilled();
           }
@@ -864,11 +1019,12 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
       const payload: Record<string, unknown> = {};
 
       fieldsContainer
-        .querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-field]")
+        .querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[data-field]")
         .forEach((el) => {
           if (el.tagName === "BUTTON") return;
           if (!el.value) return; // leave untouched fields alone rather than clearing them
           const field = el.dataset.field as string;
+          if (el.value === initialValues.get(field)) return; // unchanged
           const type = el.dataset.type;
           if (type === "picklist") payload[field] = Number(el.value);
           else if (type === "number") payload[field] = Number(el.value);
@@ -876,7 +1032,7 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
           else payload[field] = el.value;
         });
 
-      for (const field of Object.keys(chosenLookups)) {
+      for (const field of [...changedLookups]) {
         const lookup = chosenLookups[field];
         const collection = await this.resolveCollectionName(lookup.entityType);
         const navProp = await this.resolveNavigationPropertyName(field);
@@ -951,7 +1107,6 @@ export class BpfPipelineKanban implements ComponentFramework.StandardControl<IIn
     return result;
   }
 
-  /** Naive pluralization for building OData collection URLs from a lookup's entity type name. */
   /**
    * Resolves a table's real OData collection name from metadata, caching
    * the result. Verified against a live environment: a simple pluralization

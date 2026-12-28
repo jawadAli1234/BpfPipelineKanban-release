@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest>
-  <control namespace="Contoso" constructor="BpfPipelineKanban" version="0.3.0"
+  <control namespace="Contoso" constructor="BpfPipelineKanban" version="0.4.0"
             display-name-key="BPF Pipeline Kanban" description-key="Drag-and-drop kanban board driven by a real Business Process Flow, with sequential-only moves and required-field validation"
             control-type="standard">
 
