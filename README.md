@@ -6,7 +6,7 @@ A Power Apps component framework (PCF) dataset control for Dynamics 365 / Datave
 
 ## Why this exists
 
-[Pipeline Kanban](../pipeline-kanban) (a sibling project) groups records by any Choice column — simple and safe, but it can't drive an actual Business Process Flow, since BPF stage tracking lives in a separate instance table with its own validation rules, not a plain field on the record. This control does that properly: it reads your BPF's real stage definitions directly from Dataverse, enforces the same "one stage at a time" rule the native BPF bar enforces, and validates required fields before letting a card advance — with a popup to fix what's missing, right from the board.
+[Pipeline Kanban](https://github.com/jawadAli1234/pipeline-kanban) (a sibling project) groups records by any Choice column — simple and safe, but it can't drive an actual Business Process Flow, since BPF stage tracking lives in a separate instance table with its own validation rules, not a plain field on the record. This control does that properly: it reads your BPF's real stage definitions directly from Dataverse, enforces the same "one stage at a time" rule the native BPF bar enforces, and validates required fields before letting a card advance — with a popup to fix what's missing, right from the board.
 
 ## What it does
 
@@ -16,6 +16,7 @@ A Power Apps component framework (PCF) dataset control for Dynamics 365 / Datave
 - **A real popup, not a dead end** — when something's missing, choose to either fill it right there (with the correct input type per field — including a native record picker for lookups) or open the full record to edit it, with the move completing automatically once it's filled in
 - **"Always show stage fields" mode** — an optional setting that pops up every stage's full field list (required and optional) on every move, for teams that want a review step regardless of whether anything's strictly missing. Existing values are pre-filled, so nothing gets accidentally blanked out
 - **Handles records that haven't started the process yet** — creates the BPF instance record automatically the first time a fresh record is dragged forward
+- **Works on any table with a Business Process Flow** — built-in or custom; the table that stores the progress is looked up from the process itself
 - **Per-column value totals** and a stage-progression color gradient across columns, so pipeline order reads visually left to right
 
 ![Required-fields popup](screenshots/required-fields-modal.png)
@@ -25,6 +26,7 @@ A Power Apps component framework (PCF) dataset control for Dynamics 365 / Datave
 ### Option A — Install the packaged solution (recommended)
 
 1. Download the latest managed solution `.zip` from this repo's [Releases](../../releases) page
+   (currently a **pre-release**: tested in a simulated Dynamics page, not yet in a live environment, so try it in a test environment first)
 2. In [make.powerapps.com](https://make.powerapps.com), **Solutions → Import solution**, select the zip
 3. Open the view you want this on (e.g. an Opportunity view) → **Components** → add **BPF Pipeline Kanban**
 4. Set the properties:
@@ -48,6 +50,9 @@ Copy this repo's `BpfPipelineKanban/` files into the generated project, overwrit
 Getting a BPF's real stage order and required fields isn't exposed through a clean, officially documented API — the reliable source is the `clientdata` JSON blob on the process's underlying `workflow` record, which is the same semi-structured format the BPF designer itself reads and writes. This control parses that generically (looking for the `__class` type markers Dataverse embeds on each node — `StageStep`, `StepStep`, `ControlStep`) rather than assuming one fixed schema, but it was built and verified against one real "Sales Process" BPF, not the full space of possible BPF configurations. See [DEPLOYMENT.md](DEPLOYMENT.md) for how to inspect your own process's `clientdata` before trusting this against it.
 
 ## Known limitations
+
+- **2,000 records per board** — all pages of the view load automatically up to that limit; above it, the board says that counts and totals cover only the loaded records
+- **One table per process** — stages that belong to a different table (for example a Lead-to-Opportunity process) aren't supported
 
 - **No support for BPF branching/conditional paths** — assumes a simple linear stage list
 - **Related-record-count style requirements aren't supported** — if a BPF step requires "at least one related X exists" rather than a field value, this control has no way to detect that (we confirmed one real case that looked like this was actually a Boolean checklist flag underneath, not a true related-record check — but a genuine one could exist elsewhere and would currently be silently missed)

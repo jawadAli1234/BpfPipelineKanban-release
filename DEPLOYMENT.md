@@ -43,21 +43,11 @@ fetch(`/api/data/v9.2/workflows?$select=clientdata&$filter=name eq 'YOUR_PROCESS
 
 Look for `"__class":"StageStep:..."` entries (your real stages, each with a `stepLabels.list[0].labelId` that should match a real `processstage` GUID) and nested `"__class":"StepStep:..."` entries with an `isProcessRequired` flag and a `dataFieldName` — that's what this control extracts as required fields.
 
-### Step 3 — Confirm where stage progress is actually tracked
+### Step 3 — Where stage progress is stored
 
-Some environments track BPF progress directly on the record (`stageid`, `processid`, `traversedpath` fields); others — notably tables with more than one active BPF — use a separate instance table instead. Confirm which applies to you:
+Nothing to configure here. The control reads the process's unique name, opens the table with that name (each Business Process Flow has its own) and takes the column names from its metadata. This works for built-in processes such as the Opportunity Sales Process and for custom ones.
 
-```js
-fetch(`/api/data/v9.2/YOUR_ENTITY_SET_NAME(SOME_RECORD_GUID)?$select=stageid,processid,traversedpath`, {
-  headers: { "OData-MaxVersion": "4.0", "OData-Version": "4.0", Accept: "application/json" }
-}).then(r => r.json()).then(d => console.log(JSON.stringify(d, null, 2)));
-```
-
-If these come back `null` even on a record you know has progressed through the BPF, your environment likely uses the separate instance-table pattern instead (e.g. `opportunitysalesprocesses` for the standard Opportunity Sales Process). This control is built against that pattern — if your table's instance table has a different name, the relevant logical name (currently hardcoded in `index.ts` as `"opportunitysalesprocess"` / `"opportunitysalesprocesses"`) needs to be updated to match.
-
-### Step 4 — Confirm the instance table's real name if it's not Opportunity
-
-Open a record's BPF network traffic directly: with DevTools open (Network tab, filtered to Fetch/XHR, the record's GUID in the search filter), click "Next Stage" on the real BPF bar and look for a `$batch` request containing a PATCH to a table other than your main entity — its `@odata.context` will name the real instance table.
+Users need read, create and write permission on that process table. If the board says it couldn't read the process table, check their security role first.
 
 ## Part 3 — Building from source
 
